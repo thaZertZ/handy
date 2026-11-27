@@ -115,6 +115,101 @@ template <typename T>
 SomeExpr(T) -> SomeExpr<T>;
 SomeExpr(void) -> SomeExpr<void>;
 
+/// @brief Check if any type is not `void`
+template <typename T>
+concept NonVoid = !std::same_as<void, T>;
+
+/// @brief Implementation of `TrivialType`
+template <typename T>
+struct TrivialTypeImpl { using Type = const T&; };
+template <typename T>
+requires (HANDY_TRIVIAL(T))
+struct TrivialTypeImpl<T> { using Type = T; }; // Decide the most trivial type to deal with
+
+/// @brief The most trivial type to deal with when accepting a parameter of type `T`.
+///        This evaluates to `T` if `T` is trivial, otherwise it evaluates to `const T&`
+/// @tparam T Any type
+template <typename T>
+using TrivialType = typename TrivialTypeImpl<T>::Type;
+
+/// @brief Index into a type pack recursively
+/// @tparam Index The index of the type to retrieve
+/// @tparam T The first type
+/// @tparam ...Us The other types
+template <std::size_t Index, typename T, typename... Us>
+requires (Index <= 1 + sizeof...(Us)) // We need T or more elements
+struct PackIndexer {
+    using Type = typename PackIndexer<Index - 1, Us...>::Type;
+};
+template <typename T, typename... Us>
+struct PackIndexer<0, T, Us...> {
+    using Type = T; // We finally stop here
+};
+
+/// @brief Index into the types of a function's parameters
+/// @tparam Index The index of the parameter to retrieve the type of
+/// @tparam T The function pointer type
+template <std::size_t Index, typename T>
+struct NthParameterImpl { using Type = void; };
+
+// Free function specializations
+
+template <std::size_t Index, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(*)(Args...)> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(*)(Args...) noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+
+// Class specializations
+
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...)> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+
+// Class by-lvalue-ref specializations
+
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) &> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const &> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) & noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const & noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+
+// Class by-rvalue-ref specializations
+
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) &&> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const &&> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) && noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+template <std::size_t Index, typename Class, typename Ret, typename... Args>
+struct NthParameterImpl<Index, Ret(Class::*)(Args...) const && noexcept> { using Type = typename PackIndexer<Index, Args...>::Type; };
+
+/// @brief Index into the types of a function's parameters
+/// @tparam Index The index of the parameter to retrieve the type of
+/// @tparam T The function pointer type
+template <std::size_t Index, typename T>
+using NthParameter = typename NthParameterImpl<Index, T>::Type;
+
+/// @brief Helper concept that checks if a type's five constructors (default constructor, copy,
+///        copy assignment, move, move assignment) and default destructor are `noexcept`, if available.
+template <typename T>
+concept FullNoexcept = requires () {
+    HANDY_DEFAULT_CONSTRUCTIBLE(T)  ? HANDY_NOEXCEPT_DEFAULT_CONSTRUCTIBLE(T)   : true;
+    HANDY_COPY_CONSTRUCTIBLE(T)     ? HANDY_NOEXCEPT_COPY_CONSTRUCTIBLE(T)      : true;
+    HANDY_COPY_ASSIGNABLE(T)        ? HANDY_NOEXCEPT_COPY_ASSIGNABLE(T)         : true;
+    HANDY_MOVE_CONSTRUCTIBLE(T)     ? HANDY_NOEXCEPT_MOVE_CONSTRUCTIBLE(T)      : true;
+    HANDY_MOVE_ASSIGNABLE(T)        ? HANDY_NOEXCEPT_MOVE_ASSIGNABLE(T)         : true;
+    HANDY_DESTRUCTIBLE(T)           ? HANDY_NOEXCEPT_DESTRUCTIBLE(T)            : true;
+};
+
 // SentinelTraits implementation
 
 /// @brief A struct that can be specialized to provide sentinel value support for `Option`.
@@ -178,38 +273,6 @@ struct SentinelTraits<T> {
     }
 };
 
-/// @brief Implementation of `TrivialType`
-template <typename T>
-struct TrivialTypeImpl { using Type = const T&; };
-template <typename T>
-requires (HANDY_TRIVIAL(T))
-struct TrivialTypeImpl<T> { using Type = T; }; // Decide the most trivial type to deal with
-
-/// @brief The most trivial type to deal with when accepting a parameter of type `T`.
-///        This evaluates to `T` if `T` is trivial, otherwise it evaluates to `const T&`
-/// @tparam T Any type
-template <typename T>
-using TrivialType = typename TrivialTypeImpl<T>::Type;
-
-/// @brief `FirstParamTypeImpl` implementation
-template <typename T>
-struct FirstParamTypeImpl { using Type = void; };
-/// @brief `FirstParamTypeImpl` implementation partial specialization to pattern match
-/// @tparam Class The class type
-/// @tparam Ret The return type
-/// @tparam Arg The first argument
-/// @tparam ...Args The rest of the arguments
-template <typename Class, typename Ret, typename Arg, typename... Args>
-struct FirstParamTypeImpl<Ret(Class::*)(Arg, Args...)> {
-    /// @brief Final pattern matching
-    using Type = Arg;
-};
-
-/// @brief The type of the first parameter of a member function of a class type
-/// @tparam T The function pointer type
-template <typename T>
-using FirstParamType = typename FirstParamTypeImpl<T>::Type;
-
 /// @brief Helper concept for checking if a type specializes `SentinelTraits` with a `sentinel_value`
 ///        member
 template <typename T>
@@ -244,7 +307,7 @@ concept HasFromT = requires () {
         HasIsSentinel<T> ?
         std::same_as< // Check if the types of `sentinel_value` and the first parameter of `is_sentinel` are the same
             std::add_const_t<decltype(SentinelTraits<T>::sentinel_value)>,
-            typename FirstParamType<decltype(&SentinelTraits<T>::is_sentinel)>::Type>
+            NthParameter<0, decltype(&SentinelTraits<T>::is_sentinel)>>
         : true // We're good for now
     );
     {
@@ -427,7 +490,7 @@ public:
     /// @brief Check if this object holds a value with the provided `is_sentinel` method from the `SentinelTraits` specialization
     inline constexpr bool is_some()
             const HANDY_NOEXCEPT_IF (
-                HANDY_NOEXCEPT_IF(!Sentinel::is_sentinel(std::declval<FirstParamType<decltype(&Sentinel::is_sentinel)>>())) &&
+                HANDY_NOEXCEPT_IF(!Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>())) &&
                 ( ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
                 HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true )
             )
@@ -445,7 +508,7 @@ public:
     /// @brief Check if this object doesn't hold a value with the provided `is_sentinel` method from the `SentinelTraits` specialization
     inline constexpr bool is_none()
             const HANDY_NOEXCEPT_IF (
-                HANDY_NOEXCEPT_IF(Sentinel::is_sentinel(std::declval<FirstParamType<decltype(&Sentinel::is_sentinel)>>())) &&
+                HANDY_NOEXCEPT_IF(Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>())) &&
                 ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
                 HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true
             )
@@ -649,7 +712,9 @@ public:
     inline constexpr Self& reset() noexcept { value = Sentinel::sentinel_value; return *this; }
 };
 /// @brief Base implementation of `Option`. This is a partial specialization for `void` that just holds
-///        a `bool` flag. The chosen `Mode` is ignored
+///        a `bool` flag. The chosen `Mode` is ignored.
+///
+///        If you are reading this, then why did you need to use an `Option<void>` when you could have used a `bool`
 /// @tparam Mode This parameter is ignored
 template <SentinelMode Mode>
 class OptionBase<void, Mode> {
@@ -695,6 +760,35 @@ public:
 } // namespace impl
 
 // Public aliases
+
+/// @brief Check if any type is not `void`
+template <typename T>
+using NonVoid = impl::NonVoid<T>;
+
+/// @brief The most trivial type to deal with when accepting a parameter of type `T`.
+///        This evaluates to `T` if `T` is trivial, otherwise it evaluates to `const T&`
+/// @tparam T Any type
+template <typename T>
+using TrivialType = impl::TrivialType<T>;
+
+/// @brief Index into a type pack
+/// @tparam Index The index of the type to retrieve
+/// @tparam T The first type
+/// @tparam ...Us The other types
+template <std::size_t Index, typename T, typename... Us>
+using NthType = typename impl::PackIndexer<Index, T, Us...>::Type;
+
+/// @brief Retrieve the type of a function's parameter
+/// @tparam Index The index of the parameter to retrieve the type of
+/// @tparam T The function pointer type
+template <std::size_t Index, typename T>
+using NthParameter = impl::NthParameter<Index, T>;
+
+/// @brief Helper concept that checks if a type's five constructors (default constructor,
+///        copy, copy assignment, move, move assignment) and default destructor are
+///        `noexcept`, if available.
+template <typename T>
+using FullNoexcept = impl::FullNoexcept<T>;
 
 /// @brief Alias for an `Ok(T)` expression
 template <typename T>

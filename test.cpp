@@ -1,6 +1,8 @@
 #include <iostream>
 #include "handy.hpp"
 
+int foo(int a, double x, char y) noexcept;
+
 int main() {
 
     hd::Option<bool> a = hd::None;
@@ -30,6 +32,10 @@ int main() {
 
     hd::Option<void> v = hd::Some();
     v.unwrap();
+
+    static_assert(std::same_as<int, hd::NthParameter<0, decltype(&foo)>>);
+    static_assert(std::same_as<double, hd::NthParameter<1, decltype(&foo)>>);
+    static_assert(std::same_as<char, hd::NthParameter<2, decltype(&foo)>>);
 
     return 0;
 }
