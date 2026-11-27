@@ -1,0 +1,35 @@
+#include <iostream>
+#include "handy.hpp"
+
+int main() {
+
+    hd::Option<bool> a = hd::None;
+    bool b = a.emplace(true);
+    std::cout << b << '\n';
+    std::cout << a.emplace(false) << '\n';
+    a.emplace(false) = true;
+    // 10
+
+    hd::Option<std::string> s = hd::Some("wow");
+    std::cout << s.expect("no string :'(") << '\n';
+    s = hd::None;
+    std::cout << s.unwrap_or("weeacg") << '\n';
+    std::cout << s << '\n';
+
+{ // This is extremely unsafe code, but it is to show that `BoolProxy` works like a regular reference
+    hd::Option<bool> x = hd::None;
+    auto r = x.emplace(true);
+    x = hd::None;
+    r = true;
+
+    hd::Option<int> i = hd::None;
+    int& j = i.emplace(123);
+    i = hd::None;
+    j = 123;
+}
+
+    hd::Option<void> v = hd::Some();
+    v.unwrap();
+
+    return 0;
+}
