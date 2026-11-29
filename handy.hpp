@@ -7,6 +7,7 @@
 #include <string_view>
 #include <limits> // std::numeric_limits
 #include <functional> // std::invoke()
+#include <bit>
 
 // A lot of helpers
 
@@ -52,11 +53,16 @@
         HANDY_TRIVIALLY_DEFAULT_CONSTRUCTIBLE(type) && HANDY_TRIVIALLY_COPYABLE(type) && HANDY_TRIVIALLY_MOVABLE(type) && HANDY_TRIVIALLY_DESTRUCTIBLE(type) \
     )
 
-#define HANDY_EQ_COMPARABLE(type)                   std::equality_comparable<T>
+#define HANDY_EQ_COMPARABLE(type)                   std::equality_comparable<type>
 
 /// @brief Handy data types for everyday use
 namespace hd {
 
+
+// Forward declarations
+
+template <std::integral T>
+class NonZero;
 
 /// @brief Implementation details
 namespace impl {
@@ -210,6 +216,28 @@ concept FullNoexcept = requires () {
     HANDY_DESTRUCTIBLE(T)           ? HANDY_NOEXCEPT_DESTRUCTIBLE(T)            : true;
 };
 
+/// @brief Helper concept to check if a floating point type is not padded (unlike 80bit `long double`
+///        platform-dependent extensions)
+template <typename T>
+concept UnpaddedFloat = requires () {
+    requires (std::floating_point<T>);
+    // Don't require `std::numberic_limits<T>::is_iec556` because `std::bfloat16` isn't
+    requires (std::numeric_limits<T>::radix == 2);
+    requires (
+        (
+            1 + ( // Sign bit
+                // Exponent bits, we have as many bits as the ones required to represent the maximum exponent
+                std::bit_width(
+                    // We have to make it unsigned to make it work with `std::bit_width`
+                    static_cast<std::make_unsigned_t<decltype(std::numeric_limits<T>::max_exponent)>>(
+                        std::numeric_limits<T>::max_exponent
+                    )
+                )
+            ) + (std::numeric_limits<T>::digits - 1) // We need to subtract `1` here because the implicit mantissa bit is counted
+        ) == sizeof(T) * CHAR_BIT // Check against the size of this type multiplied by the bits we have in a byte
+    );
+};
+
 // SentinelTraits implementation
 
 /// @brief A struct that can be specialized to provide sentinel value support for `Option`.
@@ -224,7 +252,7 @@ concept FullNoexcept = requires () {
 ///        specialization, called `from_t`, accepting a `T` or `const T&` value and returning `U`.
 ///        The type of `sentinel_value` and of the only parameter of `is_sentinel` must be the same.
 ///        
-///        There are the premade specializations:
+///        These are the premade specializations:
 ///
 ///        - `SentinelTraits<T*>::sentinel_value = nullptr`
 ///
@@ -233,6 +261,8 @@ concept FullNoexcept = requires () {
 ///        - `SentinelTraits<bool>::sentinel_value = static_cast<std::uint8_t>(2)`
 ///
 ///        - `SentinelTraits<float>::sentinel_value = qNaN` (or any floating point type)
+///
+///        - `SentinelTraits<NonZero<T>>::sentinel_value = 0`
 template <typename T>
 struct SentinelTraits {};
 
@@ -242,7 +272,7 @@ struct SentinelTraits {};
 template <typename T>
 struct SentinelTraits<T*> {
     static constexpr const T* sentinel_value = nullptr;
-    static constexpr bool is_sentinel(T* ptr) noexcept { return ptr == nullptr; }
+    static constexpr bool is_sentinel(const T* const ptr) noexcept { return ptr == nullptr; }
 };
 
 /// @brief This premade `SentinelTraits` specialization treats `nullptr` as a sentinel value
@@ -261,16 +291,43 @@ struct SentinelTraits<bool> {
     static constexpr std::uint8_t from_t(bool val) noexcept { return val ? 1 : 0; }
 };
 
+/// @brief Helper struct to `bit_cast` to an array instead of a type
+/// @tparam T The type contained by the array
+/// @tparam N The number of elements
+template <typename T, std::size_t N>
+struct DummyArray { T data[N] = {}; };
+
 /// @brief This premade `SentinelTraits` specialization treats a quiet NaN as a sentinel value
-/// @tparam T Any floating point type
-template <typename T>
-requires (std::is_floating_point_v<T>)
+/// @tparam T Any unpadded floating point type
+template <UnpaddedFloat T>
 struct SentinelTraits<T> {
     static constexpr const T sentinel_value = std::numeric_limits<T>::quiet_NaN();
     static constexpr bool is_sentinel(T val) noexcept {
-        // NaNs are the only values that don't compare equal to themselves
-        return val != val; // TODO: must check if it is qNaN too
+        using Bytes = DummyArray<std::byte, sizeof(T)>;
+        // We have a byte array with the qNaN ready
+        // We use a qNaN as the byte array because, when we AND the two values, we want to discard
+        // the sign and any payload bits that are not the signaling bit, which the qNaN already has active
+        // for us so we can use it as a bitmask
+        constexpr Bytes qnan = std::bit_cast<Bytes>(sentinel_value);
+        Bytes v = std::bit_cast<Bytes>(val);
+
+        // Check and return at the first mismatch
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            // AND the two so we only check the bits we care about
+            if ((v.data[i] & qnan.data[i]) != qnan.data[i]) return false;
+
+        return true;
     }
+};
+
+/// @brief This premade `SentinelTraits` specialization treats the value `0` in any `NonZero<T>`
+///        type as a sentinel value
+/// @tparam T The integral type contained in the `NonZero<T>` object
+template <std::integral T>
+struct SentinelTraits<NonZero<T>> {
+    static constexpr const T sentinel_value = 0;
+    static constexpr bool is_sentinel(T val) noexcept { return sentinel_value == val; }
+    static constexpr T from_t(NonZero<T> val) noexcept { return val; }
 };
 
 /// @brief Helper concept for checking if a type specializes `SentinelTraits` with a `sentinel_value`
@@ -300,7 +357,7 @@ concept HasIsSentinel = requires () {
 /// @tparam T The type that specializes `SentinelTraits`
 /// @tparam U The type of the specialization's `sentinel_value` member and optionally of the first parameter of
 ///           its `is_sentinel` member function
-template <typename T, typename U>
+template <typename T>
 concept HasFromT = requires () {
     requires (HasSentinel<T>);
     requires (
@@ -326,7 +383,7 @@ concept ValidSentinel = requires () {
     requires (HasSentinel<T>);
     requires (HasIsSentinel<T> || std::equality_comparable<T>); // We need either a premade method or equality comparison
     requires (!std::same_as<std::remove_const_t<decltype(SentinelTraits<T>::sentinel_value)>, T> ? // If `sentinel_value` is not `T`
-        (HasFromT<T, std::remove_const_t<decltype(SentinelTraits<T>::sentinel_value)>>) // Check for a valid `from_t` method
+        HasFromT<T> // Check for a valid `from_t` method
         : true // Otherwise we're good
     );
 };
@@ -334,13 +391,8 @@ concept ValidSentinel = requires () {
 /// @brief Helper concept for checking if a value of a type that specializes `SentinelTraits` needs to be converted to
 ///        match the type of the specialization's `sentinel_value` static member
 template <typename T>
-concept ShouldConvertSentinel = requires () {
-    requires (ValidSentinel<T>);
-    requires (
-        std::same_as<T, std::remove_const_t<decltype(SentinelTraits<T>::sentinel_value)>> ?
-        false : true // If they are the same we don't need to convert
-    );
-};
+concept ShouldConvertSentinel = ValidSentinel<T> &&
+    !std::same_as<T, std::remove_const_t<decltype(SentinelTraits<T>::sentinel_value)>>;
 
 /// @brief Helper type for specifying to always use sentinel values when available for `Option`.
 ///        This is the default behaviour
@@ -353,7 +405,7 @@ template <typename T>
 concept SentinelMode = std::same_as<T, UseSentinel> || std::same_as<T, NoSentinel>;
 
 /// @brief Base and fallback implementation of `Option`
-/// @tparam T The type the option should hold
+/// @tparam T The type the `Option` should hold
 /// @tparam Mode `UseSentinel` by default. Set to `NoSentinel` to never use `SentinelTraits` specializations
 template <typename T, SentinelMode Mode = UseSentinel>
 class OptionBase {
@@ -437,11 +489,10 @@ public:
     }
 };
 /// @brief Base implementation of `Option` relying on `SentinelTraits` specializations
-/// @tparam T 
-/// @tparam Mode 
-template <typename T, SentinelMode Mode>
-requires (std::same_as<Mode, UseSentinel> && ValidSentinel<T>)
-class OptionBase<T, Mode> {
+/// @tparam T The type the `Option` should hold
+template <typename T>
+requires (ValidSentinel<T>)
+class OptionBase<T, UseSentinel> {
 protected:
 
     /// @brief Actual data
@@ -453,7 +504,7 @@ protected:
 public:
 
     /// @brief Member type alias for referencing this type
-    using Self = OptionBase<T, Mode>;
+    using Self = OptionBase<T, UseSentinel>;
 
     /// @brief Default constructor initializing to `None`
     OptionBase() HANDY_NOEXCEPT_IF(HANDY_NOEXCEPT_COPY_CONSTRUCTIBLE(T))
@@ -491,38 +542,53 @@ public:
     inline constexpr bool is_some()
             const HANDY_NOEXCEPT_IF (
                 HANDY_NOEXCEPT_IF(!Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>())) &&
-                ( ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
-                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true )
-            )
-            requires (HasIsSentinel<T>)
-        { return !Sentinel::is_sentinel(ShouldConvertSentinel<T> ? Sentinel::from_t(value) : value); }
+                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) // Check if the conversion would throw
+            ) requires (ShouldConvertSentinel<T> && HasIsSentinel<T>) // Here we need to convert
+        { return !Sentinel::is_sentinel(Sentinel::from_t(value)); }
+    inline constexpr bool is_some()
+            const HANDY_NOEXCEPT_EXPR(!Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>()))
+            requires (!ShouldConvertSentinel<T> && HasIsSentinel<T>) // Here we don't
+        { return !Sentinel::is_sentinel(value); }
+
     /// @brief Check if this object holds a value by using regular equality comparison. This requires `T` to be equality comparable
     inline constexpr bool is_some()
             const HANDY_NOEXCEPT_IF (
-                HANDY_NOEXCEPT_EQ_COMPARABLE(T) &&
-                ( ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
-                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true )
+                HANDY_NOEXCEPT_EQ_COMPARABLE(decltype(Sentinel::sentinel_value)) &&
+                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) // Check if the conversion would throw
             )
-            requires (!HasIsSentinel<T> && HANDY_EQ_COMPARABLE(T))
-        { return !((ShouldConvertSentinel<T> ? Sentinel::from_t(value) : value) == Sentinel::sentinel_value); }
+            // Here we need to convert. We also use `decltype(Sentinel::sentinel_value)` because we need to convert
+            requires (ShouldConvertSentinel<T> && !HasIsSentinel<T> && HANDY_EQ_COMPARABLE(decltype(Sentinel::sentinel_value)))
+        { return !(Sentinel::from_t(value) == Sentinel::sentinel_value); }
+    inline constexpr bool is_some()
+            const HANDY_NOEXCEPT_IF(HANDY_NOEXCEPT_EQ_COMPARABLE(T)) // Here we don't need to convert
+            requires (!ShouldConvertSentinel<T> && !HasIsSentinel<T> && HANDY_EQ_COMPARABLE(T))
+        { return !(value == Sentinel::sentinel_value); }
+
     /// @brief Check if this object doesn't hold a value with the provided `is_sentinel` method from the `SentinelTraits` specialization
     inline constexpr bool is_none()
             const HANDY_NOEXCEPT_IF (
-                HANDY_NOEXCEPT_IF(Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>())) &&
-                ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
-                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true
-            )
-            requires (HasIsSentinel<T>)
-        { return Sentinel::is_sentinel(ShouldConvertSentinel<T> ? Sentinel::from_t(value) : value); }
+                HANDY_NOEXCEPT_IF(Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>)) &&
+                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) // Check if the conversion would throw
+            ) requires (ShouldConvertSentinel<T> && HasIsSentinel<T>) // Here we need to convert
+        { return Sentinel::is_sentinel(Sentinel::from_t(value)); }
+    inline constexpr bool is_none()
+            const HANDY_NOEXCEPT_EXPR(Sentinel::is_sentinel(std::declval<NthParameter<0, decltype(&Sentinel::is_sentinel)>>))
+            requires (!ShouldConvertSentinel<T> && HasIsSentinel<T>) // Here we don't
+        { return Sentinel::is_sentinel(value); }
+
     /// @brief Check if this object doesn't hold a value by using regular equality comparison. This requires `T` to be equality comparable
     inline constexpr bool is_none()
             const HANDY_NOEXCEPT_IF (
-                HANDY_NOEXCEPT_EQ_COMPARABLE(T) &&
-                ( ShouldConvertSentinel<T> ? // If we should convert, check if the conversion would throw
-                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) : true )
+                HANDY_NOEXCEPT_EQ_COMPARABLE(decltype(Sentinel::sentinel_value)) &&
+                HANDY_NOEXCEPT_IF(Sentinel::from_t(value)) // Check if the conversion would throw
             )
-            requires (!HasIsSentinel<T> && HANDY_EQ_COMPARABLE(T))
-        { return (ShouldConvertSentinel<T> ? Sentinel::from_t(value) : value) == Sentinel::sentinel_value; }
+            // Here we need to convert. We also use `decltype(Sentinel::sentinel_value)` because we need to convert
+            requires (ShouldConvertSentinel<T> && !HasIsSentinel<T> && HANDY_EQ_COMPARABLE(decltype(Sentinel::sentinel_value)))
+        { return Sentinel::from_t(value) == Sentinel::sentinel_value; }
+    inline constexpr bool is_none()
+            const HANDY_NOEXCEPT_IF(HANDY_NOEXCEPT_EQ_COMPARABLE(T)) // Here we don't need to convert
+            requires (!ShouldConvertSentinel<T> && !HasIsSentinel<T> && HANDY_EQ_COMPARABLE(T))
+        { return value == Sentinel::sentinel_value; }
 
     /// @brief Construct in place an object of type `T`, destroying the currently live object if present
     /// @tparam ...Args Constructor argument types
@@ -623,10 +689,8 @@ public:
 /// @brief Base implementation of `Option`. This is a partial specialization for `T*` that uses the
 ///        premade `SentinelTraits` specialization if specified
 /// @tparam T A pointer type
-/// @tparam Mode This argument is ignored
-template <typename T, SentinelMode Mode>
-requires (std::same_as<Mode, UseSentinel>)
-class OptionBase<T*, Mode> {
+template <typename T>
+class OptionBase<T*, UseSentinel> {
 protected:
 
     /// @brief Actual data
@@ -638,7 +702,7 @@ protected:
 public:
 
     /// @brief Member type alias for referencing this type
-    using Self = OptionBase<T*, Mode>;
+    using Self = OptionBase<T*, UseSentinel>;
 
     /// @brief Default constructor initializing to `None`
     OptionBase() noexcept : value(Sentinel::sentinel_value) {}
@@ -669,9 +733,8 @@ public:
 /// @brief Base implementation of `Option`. This is a partial specialization for `T&` that uses the
 ///        premade `SentinelTraits` specialization if specified
 /// @tparam T An lvalue reference type
-template <typename T, SentinelMode Mode>
-requires (std::same_as<Mode, UseSentinel>)
-class OptionBase<T&, Mode> {
+template <typename T>
+class OptionBase<T&, UseSentinel> {
 protected:
 
     /// @brief Actual data
@@ -683,7 +746,7 @@ protected:
 public:
 
     /// @brief Member type alias for referencing this type
-    using Self = OptionBase<T&, Mode>;
+    using Self = OptionBase<T&, UseSentinel>;
 
     /// @brief Default constructor initializing to `None`
     OptionBase() noexcept : value(Sentinel::sentinel_value) {}
@@ -734,7 +797,7 @@ public:
     OptionBase(NoneType) noexcept : valid(false) {}
     /// @brief `Some()` constructor
     OptionBase(SomeExpr<void>&&) noexcept : valid(true) {}
-    /// @brief In place `Some()` constructor
+    /// @brief In-place `Some()` constructor
     OptionBase(std::in_place_t, SomeExpr<void>&&) noexcept : valid(true) {}
 
     /// @brief Default destructor
@@ -756,14 +819,60 @@ public:
     /// @brief Set this object to `None`
     inline constexpr Self& reset() noexcept { valid = false; return *this; }
 };
+/// @brief Base implementation of `Option`. This is a partial specialization for `NonZero<T>` types
+/// @tparam T The type held by the `NonZero` object
+template <std::integral T>
+class OptionBase<NonZero<T>, UseSentinel> {
+protected:
+
+    /// @brief Integral value
+    T value;
+
+    /// @brief Member type alias for the `T` specialization of `SentinelTraits`
+    using Sentinel = SentinelTraits<NonZero<T>>;
+
+public:
+
+    /// @brief Member type alias for referencing this type
+    using Self = OptionBase<NonZero<T>, UseSentinel>;
+
+    /// @brief Default constructor initializing to `None`
+    OptionBase() noexcept : value(Sentinel::sentinel_value) {}
+    /// @brief `None` constructor
+    OptionBase(NoneType) noexcept : value(Sentinel::sentinel_value) {}
+    /// @brief `Some(T)` constructor
+    OptionBase(SomeExpr<NonZero<T>>&& val) noexcept : value(Sentinel::from_t(val.value)) {}
+    /// @brief In-place constructor
+    OptionBase(std::in_place_t, NonZero<T>&& val) noexcept : value(Sentinel::from_t(val)) {}
+
+    /// @brief Default destructor
+    ~OptionBase() noexcept = default;
+
+    /// @brief `None` assignment
+    inline constexpr Self& operator=(NoneType) noexcept { value = Sentinel::sentinel_value; return *this; }
+    /// @brief `Some(T)` assignment
+    inline constexpr Self& operator=(SomeExpr<NonZero<T>>&& val) noexcept { value = Sentinel::from_t(val.value); return *this; }
+
+    /// @brief Check if this object contains a value
+    inline constexpr bool is_some() const noexcept { return !Sentinel::is_sentinel(value); }
+    /// @brief Check if this object doesn't contain a value
+    inline constexpr bool is_none() const noexcept { return Sentinel::is_sentinel(value); }
+
+    /// @brief Set the internal storage to a value and return a reference to it
+    /// @param val The new value
+    inline constexpr T& emplace(NonZero<T> val) noexcept { value = Sentinel::from_t(val); return value; }
+
+    /// @brief Set this object to `None`
+    inline constexpr Self& reset() noexcept { value = Sentinel::sentinel_value; }
+};
 
 } // namespace impl
+
 
 // Public aliases
 
 /// @brief Check if any type is not `void`
-template <typename T>
-using NonVoid = impl::NonVoid<T>;
+using impl::NonVoid;
 
 /// @brief The most trivial type to deal with when accepting a parameter of type `T`.
 ///        This evaluates to `T` if `T` is trivial, otherwise it evaluates to `const T&`
@@ -787,8 +896,16 @@ using NthParameter = impl::NthParameter<Index, T>;
 /// @brief Helper concept that checks if a type's five constructors (default constructor,
 ///        copy, copy assignment, move, move assignment) and default destructor are
 ///        `noexcept`, if available.
-template <typename T>
-using FullNoexcept = impl::FullNoexcept<T>;
+using impl::FullNoexcept;
+
+/// @brief Helper concept to check if a floating point type is not padded (unlike 80bit
+///        `long double` platform-dependent extensions)
+using impl::UnpaddedFloat;
+
+/// @brief Specify that `SentinelTraits` specializations should be used
+using impl::UseSentinel;
+/// @brief Specify that `SentinelTraits` specializations should not be used
+using impl::NoSentinel;
 
 /// @brief Alias for an `Ok(T)` expression
 template <typename T>
@@ -810,6 +927,31 @@ using Some = impl::SomeExpr<T>;
 
 /// @brief Global `None`
 inline constexpr impl::NoneType None {};
+
+/// @brief A struct that can be specialized to provide sentinel value support for `Option`.
+///
+///        A specialized instance must provide a `sentinel_value` `static` `constexpr` member
+///        of type `T` with a default value that will be the chosen sentinel value.
+///        Optionally, a `static` `constexpr` method called `is_sentinel`, accepting a `T`
+///        or `const U&` parameter and returning `bool` may be defined to provide a custom check
+///        function for a value of `T` to be a sentinel value.
+///        If `sentinel_value` needs to be of a different type `U` or `is_sentinel` needs to
+///        accept that same type, a static conversion member function must be provided in the
+///        specialization, called `from_t`, accepting a `T` or `const T&` value and returning `U`.
+///        The type of `sentinel_value` and of the only parameter of `is_sentinel` must be the same.
+///
+///        These are the premade specializations:
+///
+///        - `SentinelTraits<T*>::sentinel_value = nullptr`
+///
+///        - `SentinelTraits<T&>::sentinel_value = static_cast<T*>(nullptr)`
+///
+///        - `SentinelTraits<bool>::sentinel_value = static_cast<std::uint8_t>(2)`
+///
+///        - `SentinelTraits<float>::sentinel_value = qNaN` (or any floating point type)
+///
+///        - `SentinelTraits<NonZero<T>>::sentinel_value = 0`
+using impl::SentinelTraits;
 
 /// @brief Rust-like `Option` type with support for sentinel values
 /// @tparam T The type the `Option` should hold
@@ -964,7 +1106,9 @@ public:
     /// @brief Implicitly cast this object to `bool` checking if it holds a value
     inline constexpr operator bool() const HANDY_NOEXCEPT_EXPR(this->is_some()) { return this->is_some(); }
 };
-/// @brief Partial specialization of `Option` for `void` holding a `bool` flag and ignoring the chosen `Mode`
+/// @brief Partial specialization of `Option` for `void` holding a `bool` flag and ignoring the chosen `Mode`.
+///
+///        If you are reading this, then why did you need to use an `Option<void>` when you could have used a `bool`
 /// @tparam Mode This parameter is ignored
 template <impl::SentinelMode Mode>
 class Option<void, Mode> : private impl::OptionBase<void, Mode> {
@@ -1020,6 +1164,114 @@ public:
     inline constexpr bool operator!=(const Self& other) const noexcept { return !(*this == other); }
     /// @brief Implicitly cast this object to `bool` checking if it holds a value
     inline constexpr operator bool() const noexcept { return this->is_some(); }
+};
+
+/// @brief Integral type wrapper used to enforce that the contained value is not zero
+/// @tparam T The contained integral type
+template <std::integral T>
+class NonZero {
+private:
+
+    /// @brief Actual value
+    T value;
+
+public:
+
+    /// @brief Member type alias for referencing this type
+    using Self = NonZero<T>;
+
+    /// @brief Default constructor
+    NonZero() noexcept = delete;
+    /// @brief Checked constructor. This will throw `std::logic_error` if the provided value is zero
+    /// @param val The value to construct the wrapper with
+    NonZero(T val) {
+        if (val == 0) throw std::logic_error("hd::NonZero: Trying to set integral to zero");
+        value = val;
+    }
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<U, T>)
+    NonZero(TrivialType<U> val) {
+        T v = val; // Convert
+        if (v == 0) throw std::logic_error("hd::NonZero: Trying to set integral to zero");
+        value = v;
+    }
+    /// @brief Default destructor
+    ~NonZero() noexcept = default;
+
+    /// @brief Checked assignment. This will throw `std::logic_error` if the provided value is zero
+    /// @param val The value to assign
+    inline constexpr Self& operator=(T val) {
+        if (val == 0) throw std::logic_error("hd::NonZero: Trying to set integral to zero");
+        value = val;
+        return *this;
+    }
+    /// @brief Checked implicitly-converted assignment. This will throw `std::logic_error` if the
+    ///        provided value is zero
+    /// @tparam U The type to convert from
+    /// @param val The value to assign
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<U, T>)
+    inline constexpr Self& operator=(TrivialType<U> val) {
+        T v = val;
+        if (v == 0) throw std::logic_error("hd::NonZero: Trying to set integral to zero");
+        value = v;
+        return *this;
+    }
+
+    /// @brief Create an object, returning an `Option` that may hold it if the value wasn't zero,
+    ///        or that may not if the value was zero. Therefore this function won't throw
+    /// @param val The value to construct the wrapper with
+    static constexpr Option<Self> create(T val) noexcept {
+        if (val == 0) return None;
+        return Some(Self::create_unchecked(val)); // No double checks
+    }
+    /// @brief Create an object, implicitly converting from another type, returning an `Option`
+    ///        that may hold it if the value wasn't zero, or that may not if the value was zero.
+    ///        Therefore this function won't throw
+    /// @tparam U The type to convert from
+    /// @param val The value to construct the wrapper with
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<U, T>)
+    static constexpr Option<Self> create(TrivialType<U> val) noexcept {
+        T v = val;
+        return Self::create(v); // DRY
+    }
+
+    /// @brief Create an object without ANY checks on the provided value. It is FULL responsibility of the
+    ///        CALLER to guarantee that the value isn't zero or that it will be handled properly if it is
+    /// @param val The value to construct the wrapper with
+    static constexpr Self create_unchecked(T val) noexcept { Self self = { .value = val }; return self; }
+    /// @brief Create an object, implicitly converting from another type, without ANY checks on the provided
+    ///        value. It is FULL responsibility of the CALLER to guarantee that the value isn't zero or that
+    ///        it will be handled properly if it is
+    /// @tparam U The type to convert from
+    /// @param val The value to construct the wrapper with
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<U, T>)
+    static constexpr Self create_unchecked(TrivialType<U> val) noexcept { Self self = { .value = val }; return self; }
+
+    /// @brief Assign a value of the contained integral type without ANY checks on the provided value.
+    ///        It is FULL responsibility of the CALLER to guarantee that the value isn't zero or that it
+    ///        will be handled properly if it is
+    /// @param val The value to assign
+    inline constexpr Self& set_unchecked(T val) noexcept { value = val; return *this; }
+    /// @brief Assign a value of the contained integral type, implicitly converting from another type,
+    ///        without ANY checks on the provided value. It is FULL responsibility of the CALLER to guarantee
+    ///        that the value isn't zero or that it
+    /// @tparam U The type to convert from
+    /// @param val The value to assign
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<U, T>)
+    inline constexpr Self& set_unchecked(TrivialType<U> val) noexcept { T v = val; return this->set_unchecked(v); }
+
+    /// @brief Implicitly convert this wrapper object back to the contained integral type for full
+    ///        expression support
+    inline constexpr operator T() const noexcept { return value; }
+    /// @brief Implicitly convert this wrapper object to another compatible type
+    /// @tparam U The type to convert to
+    template <typename U>
+    requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<T, U>)
+    inline constexpr operator U() const noexcept { return value; }
 };
 
 } // namespace hd
