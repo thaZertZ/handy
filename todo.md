@@ -1,12 +1,8 @@
 
 # Todo
 
-In order of priority:
-
 - Implement `Result<T, E>` (Rust-like `Result`)
 - Implement `Either<L, R>` (Rust-like `Either`, which is the exact same as `Result`)
-- Implement `max` as a variadic function accepting many integral types, not necessarily the
-  same, and make a `min` counterpart
 - Add `using`s outside the `hd` namespace for things like `Option<T>` and expression structs
   with a macro `HANDY_NO_USING` that turns off these exports
 - Add a `float_fmt` function that accepts a floating point type and an enum with options
@@ -18,6 +14,6 @@ In order of priority:
 - Add an `as_base<>` function that returns a string with a given integer represented in a base (1, 2, 3,
   4, 8, 10, 16, 32, 62 and 64) passed as a template parameter with a `static_assert` checking for it to be
   supported
-- Add a `SameSizedInt` templated type alias that evaluates to an unsigned integer type of the same size
-  of the type, otherwise fail a `static_assert` and explain it with a string
+- Make `max` and `min` functions return a type that can safely represent the range of all provided types,
+  erroring at compile-time if not possible
 - Write `readme.md`

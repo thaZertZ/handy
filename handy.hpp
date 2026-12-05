@@ -9,6 +9,31 @@
 #include <functional> // std::invoke()
 #include <bit>
 
+// Available feature macros:
+// - `HANDY_NO_USING`: don't define aliases to the global namespace
+// - `HANDY_UNDEF`: undefine every `HANDY_*` macro except for this one
+// - `HANDY_FMT_UTILS`: define formatting functions for data types
+// - `HANDY_IO`: define overloads and specialization for standard library I/O
+// - `HANDY_ALL_FEATURES`: include all features of HANDY in the compilation process
+
+// For testing
+//#define HANDY_ALL_FEATURES
+#ifdef HANDY_ALL_FEATURES
+
+#define HANDY_FMT_UTILS
+#define HANDY_IO
+
+#endif // HANDY_ALL_FEATURES
+
+#ifdef HANDY_FMT_UTILS
+#include <string> // Unused for now
+#endif // HANDY_FMT_UTILS
+
+#ifdef HANDY_IO
+#include <iostream> // Also unused for now
+#include <format> // Same
+#endif // HANDY_IO
+
 // A lot of helpers
 
 #define HANDY_NOEXCEPT_IF(expr) noexcept(expr)
@@ -238,6 +263,198 @@ concept UnpaddedFloat = requires () {
     );
 };
 
+/// @brief Helper type for specifying that a compile-time computation is allowed to fail compilation
+struct CanFail {};
+/// @brief Helper type for specifying that a compile-time computation is not allowed to fail compilation
+struct DontFail {};
+
+/// @brief Helper concept for checking if a type is one of the two used to decide how to deal with compile-time
+///        computation errors, being `hd::CanFail` and `hd::DontFail`
+template <typename T>
+concept FailureMethod = std::same_as<T, CanFail> || std::same_as<T, DontFail>;
+
+template <typename T, FailureMethod Fail>
+struct SameSizedInt;
+// Forward declaration for early specializations
+
+template <typename T, FailureMethod Fail>
+requires (sizeof(T) == sizeof(std::uint8_t))
+struct SameSizedInt<T, Fail> { using Type = std::uint8_t; };
+template <typename T, FailureMethod Fail>
+requires (sizeof(T) == sizeof(std::uint16_t))
+struct SameSizedInt<T, Fail> { using Type = std::uint16_t; };
+template <typename T, FailureMethod Fail>
+requires (sizeof(T) == sizeof(std::uint32_t))
+struct SameSizedInt<T, Fail> { using Type = std::uint32_t; };
+template <typename T, FailureMethod Fail>
+requires (sizeof(T) == sizeof(std::uint64_t))
+struct SameSizedInt<T, Fail> { using Type = std::uint64_t; };
+
+/// @brief Find the unsigned integer type with the same size as the provided type. By default,
+///        compilation fails if there is no integer type available. To avoid this, specify the second
+///        optional template parameter as `hd::DontFail`. When no integer type is available, the member
+///        type alias is set to `void`
+/// @tparam T The type to match the size of
+/// @tparam Fail Set to `hd::CanFail`, by default, if compilation is allowed to fail when an integer type
+///              of the same size is found, or set to `hd::DontFail` to avoid failing compilation
+template <typename T, FailureMethod Fail = CanFail>
+struct SameSizedInt {
+    using Type = void;
+    static_assert(!std::same_as<Fail, CanFail>, "hd::SameSizedInt: No unsigned integer type matches the size of the provided type");
+};
+
+template <typename T>
+concept LessComparable = requires () {
+    { std::declval<T>() < std::declval<T>() } -> std::convertible_to<bool>;
+};
+template <typename T, typename U>
+concept LessComparableWith = requires () {
+    { std::declval<T>() < std::declval<U>() } -> std::convertible_to<bool>;
+};
+
+template <typename T>
+concept LessEqComparable = requires () {
+    { std::declval<T>() <= std::declval<T>() } -> std::convertible_to<bool>;
+};
+template <typename T, typename U>
+concept LessEqComparableWith = requires () {
+    { std::declval<T>() <= std::declval<U>() } -> std::convertible_to<bool>;
+};
+
+template <typename T>
+concept MoreComparable = requires () {
+    { std::declval<T>() > std::declval<T>() } -> std::convertible_to<bool>;
+};
+template <typename T, typename U>
+concept MoreComparableWith = requires () {
+    { std::declval<T>() > std::declval<U>() } -> std::convertible_to<bool>;
+};
+
+template <typename T>
+concept MoreEqComparable = requires () {
+    { std::declval<T>() >= std::declval<T>() } -> std::convertible_to<bool>;
+};
+template <typename T, typename U>
+concept MoreEqComparableWith = requires () {
+    { std::declval<T>() >= std::declval<U>() } -> std::convertible_to<bool>;
+};
+
+/// @brief Evaluate to a type if a condition is true or to another if the condition is false
+/// @tparam Cond The condition
+/// @tparam T The type to evaluate to if the condition is true
+/// @tparam U The type to evaluate to if the condition is false
+template <bool Cond, typename T, typename F>
+struct ConditionalType { using Type = T; };
+template <typename T, typename F>
+struct ConditionalType<false, T, F> { using Type = F; };
+
+template <bool Cond, auto T, auto F>
+struct ConditionalValue { static constexpr const auto value = T; };
+template <auto T, auto F>
+struct ConditionalValue<false, T, F> { static constexpr const auto value = F; };
+
+/// @brief Create a static member containing the maximum of two comparable values
+/// @tparam T The first value
+/// @tparam U The second value
+template <auto X, auto Y>
+requires (MoreEqComparableWith<decltype(X), decltype(Y)>)
+struct Max { static constexpr const auto value = X >= Y ? X : Y; };
+
+/// @brief Create a member type alias referencing the type with the largest size in
+///        the provided set of types
+/// @tparam T The first type
+/// @tparam ...Us All other types
+template <typename T, typename... Us>
+struct MaxSized {
+    using Type = typename
+        ConditionalType<sizeof(T) >= sizeof(typename MaxSized<Us...>::Type),
+            T,
+            typename MaxSized<Us...>::Type
+        >::Type;
+};
+template <typename T>
+struct MaxSized<T> { using Type = T; };
+
+/// @brief Create a static member containing the minimum of two comparable values
+/// @tparam T The first value
+/// @tparam U The second value
+template <auto X, auto Y>
+requires (LessEqComparableWith<decltype(X), decltype(Y)>)
+struct Min { static constexpr const auto value = X <= Y ? X : Y; };
+
+/// @brief Create a member type alias referencing the type with the smallest size in
+///        the provided set of types
+/// @tparam T The first type
+/// @tparam ...Us All other types
+template <typename T, typename... Us>
+struct MinSized {
+    using Type = typename
+        ConditionalType<sizeof(T) <= sizeof(typename MinSized<Us...>::Type),
+            T,
+            typename MinSized<Us...>::Type
+        >::Type;
+};
+template <typename T>
+struct MinSized<T> { using Type = T; };
+
+/// @brief Helper concept to check if an integral type can represent the range of another one
+/// @tparam T The first type
+/// @tparam U The second type
+template <typename T, typename U>
+concept CanRepresentRange = requires () {
+    requires (std::integral<T> && std::integral<U>);
+    requires (
+        std::is_signed_v<T> == std::is_signed_v<U> ? (
+            std::numeric_limits<T>::digits >= std::numeric_limits<U>::digits
+        ) : (
+            std::is_signed_v<T> ? (
+                // A signed type needs an extra bit to represent the range of an unsigned type
+                std::numeric_limits<T>::digits > std::numeric_limits<U>::digits
+            ) : false // An unsigned type cannot represent the range of a signed type
+        )
+    );
+};
+
+/// @brief Helper concept to check if a type pack contains another type
+/// @tparam T The type to search for
+/// @tparam ...Us The type pack to search in
+template <typename T, typename... Us>
+concept PackContains = requires () {
+    requires (sizeof...(Us) != 0);
+    requires (std::same_as<T, Us> || ...);
+};
+
+/// @brief Retrieve the index of a type in a type pack, evaluating to `~0ULL` if the type
+///        is not contained in the pack
+/// @tparam T The type to get the index of
+/// @tparam ...Us The pack to search in
+template <typename T, typename... Us>
+struct IndexOfImpl;
+
+template <typename T, typename U, typename... Us>
+requires (std::same_as<T, U>)
+struct IndexOfImpl<T, U, Us...> {
+    static constexpr const std::size_t index = 0;
+}; // This is the case that breaks
+
+template <typename T>
+struct IndexOfImpl<T> {
+    static constexpr const std::size_t index = ~0ULL;
+}; // This is the case in which we have no more elements left
+
+template <typename T, typename U, typename... Us>
+struct IndexOfImpl<T, U, Us...> {
+    static constexpr const std::size_t next = IndexOfImpl<T, Us...>::index;
+    static constexpr const std::size_t index = ConditionalValue<
+        next == ~0ULL, // If the next one is invalid
+        ~0ULL, // We are also invalid
+        next + 1 // Otherwise this is what we do
+    >::value;
+};
+
+template <typename T, typename... Us>
+static constexpr const std::size_t IndexOf = IndexOfImpl<T, Us...>::index;
+
 // SentinelTraits implementation
 
 /// @brief A struct that can be specialized to provide sentinel value support for `Option`.
@@ -350,7 +567,7 @@ concept HasIsSentinel = requires () {
             // reference to it (implicit)
             std::declval<std::remove_const_t<decltype(SentinelTraits<T>::sentinel_value)>>()
         )
-    } -> std::same_as<bool>; // And that it returns bool
+    } -> std::convertible_to<bool>; // And that it returns some kind of truthiness value
 };
 
 /// @brief Helper concept for checking if a specialization of `SentinelTraits` has a valid `from_t` static method
@@ -902,6 +1119,97 @@ using impl::FullNoexcept;
 ///        `long double` platform-dependent extensions)
 using impl::UnpaddedFloat;
 
+/// @brief Helper type for specifying that a compile-time computation is allowed to fail compilation
+using impl::CanFail;
+/// @brief Helper type for specifying that a compile-time computation is not allowed to fail compilation
+using impl::DontFail;
+
+/// @brief Helper concept for checking if a type is one of the two used to decide how to deal with compile-time
+///        computation errors, being `hd::CanFail` and `hd::DontFail`
+using impl::FailureMethod;
+
+/// @brief Find the unsigned integer type with the same size as the provided type. By default,
+///        compilation fails if there is no integer type available. To avoid this, specify the second
+///        optional template parameter as `hd::DontFail`. When no integer type is available,
+///        this will evaluate to `void`
+/// @tparam T The type to match the size of
+/// @tparam Fail Set to `hd::CanFail`, by default, if compilation is allowed to fail when an integer type
+///              of the same size is found, or set to `hd::DontFail` to avoid failing compilation
+template <typename T, FailureMethod Fail = CanFail>
+using SameSizedInt = typename impl::SameSizedInt<T, Fail>::Type;
+
+/// @brief Helper concept to check if a value of any type can be compared with the "less-than" operator
+///        against another value of the same type
+using impl::LessComparable;
+/// @brief Helper concept to check if a value of any type can be compared with the "less-than" operator
+///        against a value of another type
+using impl::LessComparableWith;
+/// @brief Helper concept to check if a value of any type can be compared with the "less-than-or-equal" operator
+///        against another value of the same type
+using impl::LessEqComparable;
+/// @brief Helper concept to check if a value of any type can be compared with the "less-than-or-equal" operator
+///        against a value of another type
+using impl::LessEqComparableWith;
+/// @brief Helper concept to check if a value of any type can be compared with the "more-than" operator
+///        against another value of the same type
+using impl::MoreComparable;
+/// @brief Helper concept to check if a value of any type can be compared with the "more-than" operator
+///        against a value of another type
+using impl::MoreComparableWith;
+/// @brief Helper concept to check if a value of any type can be compared with the "more-than-or-equal" operator
+///        against another value of the same type
+using impl::MoreEqComparable;
+/// @brief Helper concept to check if a value of any type can be compared with the "more-than-or-equal" operator
+///        against a value of another type
+using impl::MoreEqComparableWith;
+
+/// @brief Evaluate to a type if a condition is true or to another if the condition is false
+/// @tparam Cond The condition
+/// @tparam T The type to evaluate to if the condition is true
+/// @tparam U The type to evaluate to if the condition is false
+template <bool Cond, typename T, typename F>
+using ConditionalType = typename impl::ConditionalType<Cond, T, F>::Type;
+
+/// @brief Evaluate to the maximum of two comparable values
+/// @tparam T The first value
+/// @tparam U The second value
+template <auto X, auto Y>
+requires (MoreEqComparableWith<decltype(X), decltype(Y)>)
+static constexpr const auto Max = impl::Max<X, Y>::value;
+
+/// @brief Evaluate to the type with the largest size in the provided set of types
+/// @tparam T The first type
+/// @tparam ...Us All other types
+template <typename T, typename... Us>
+using MaxSized = typename impl::MaxSized<T, Us...>::Type;
+
+/// @brief Evaluate to the minimum of two comparable values
+/// @tparam T The first value
+/// @tparam U The second value
+template <auto X, auto Y>
+requires (LessEqComparableWith<decltype(X), decltype(Y)>)
+static constexpr const auto Min = impl::Min<X, Y>::value;
+
+/// @brief Evaluate to the type with the smallest size in the provided set of types
+/// @tparam T The first type
+/// @tparam ...Us All other types
+template <typename T, typename... Us>
+using MinSized = typename impl::MinSized<T, Us...>::Type;
+
+/// @brief Helper concept to check if an integral type can represent the range of another one
+/// @tparam T The first type
+/// @tparam U The second type
+using impl::CanRepresentRange;
+/// @brief Helper concept to check if a type pack contains another type
+/// @tparam T The type to search for
+/// @tparam ...Us The type pack to search in
+using impl::PackContains;
+/// @brief Retrieve the index of a type in a type pack, evaluating to `~0ULL` if the type
+///        is not contained in the pack
+/// @tparam T The type to get the index of
+/// @tparam ...Us The pack to search in
+using impl::IndexOf;
+
 /// @brief Specify that `SentinelTraits` specializations should be used
 using impl::UseSentinel;
 /// @brief Specify that `SentinelTraits` specializations should not be used
@@ -1273,6 +1581,29 @@ public:
     requires (!std::same_as<std::remove_cvref_t<T>, U> && std::convertible_to<T, U>)
     inline constexpr operator U() const noexcept { return value; }
 };
+
+
+// Utility functions
+
+template <std::integral T, std::integral... Us>
+inline constexpr MaxSized<T, Us...> max(T t, Us... us) noexcept {
+    // Stopping condition
+    if constexpr (sizeof...(Us) == 0) return t;
+    else {
+        MaxSized<T, Us...> m = max<>(us...); // We upcast here
+        return t >= m ? t : m;
+    }
+}
+
+template <std::integral T, std::integral... Us>
+inline constexpr MaxSized<T, Us...> min(T t, Us... us) noexcept {
+    // Stopping condition
+    if constexpr (sizeof...(Us) == 0) return t;
+    else {
+        MaxSized<T, Us...> m = min<>(us...); // We upcast here
+        return t <= m ? t : m;
+    }
+}
 
 } // namespace hd
 
